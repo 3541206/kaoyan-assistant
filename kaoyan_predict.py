@@ -6,19 +6,25 @@ import subprocess
 import json
 import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 PREDICT_DIR = Path(__file__).parent / "kaoyan_predict"
 SCRIPT = PREDICT_DIR / "exam-forecast-real.mjs"
+load_dotenv(Path(__file__).with_name(".env"))
 
 
 class KaoyanPredictError(Exception):
     pass
 
 
+def _node_binary():
+    return os.environ.get("NODE_BINARY", "").strip() or "node"
+
+
 def check_node_available():
     try:
         subprocess.run(
-            ["node", "--version"],
+            [_node_binary(), "--version"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -29,20 +35,36 @@ def check_node_available():
         return False
 
 
-def predict(school, major="", session="27届", timeout=90):
+def predict(school, major="", session="27届", timeout=90, match_mode="fuzzy", degree_type="", major_code="", include_media=True, media_timeout_ms=12000):
     if not SCRIPT.exists():
         raise KaoyanPredictError("预测引擎文件缺失")
     if not school.strip():
         raise KaoyanPredictError("请输入学校名称")
 
+    match_mode = "exact" if match_mode == "exact" else "fuzzy"
+    degree_type = (degree_type or "").strip()
+    major_code = (major_code or "").strip()
+
     args = [
-        "node",
+        _node_binary(),
         str(SCRIPT),
         "-s", school.strip(),
-        "-m", major.strip() if major else school.strip(),
         "-e", session,
+        "--match-mode", match_mode,
         "-j",
     ]
+    if major and major.strip():
+        args.extend(["-m", major.strip()])
+    elif not major_code:
+        args.extend(["-m", school.strip()])
+    if major_code:
+        args.extend(["--major-code", major_code])
+    if degree_type:
+        args.extend(["--degree-type", degree_type])
+    if not include_media:
+        args.append("--no-media")
+    else:
+        args.extend(["--media-timeout-ms", str(media_timeout_ms)])
 
     try:
         result = subprocess.run(
@@ -55,7 +77,7 @@ def predict(school, major="", session="27届", timeout=90):
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except FileNotFoundError:
-        raise KaoyanPredictError("未检测到 Node.js，请先安装 Node.js")
+        raise KaoyanPredictError("未检测到 Node.js，请先安装 Node.js 或在 .env 配置 NODE_BINARY")
     except subprocess.TimeoutExpired:
         raise KaoyanPredictError(f"查询超时（>{timeout}秒），请稍后重试")
 
@@ -101,12 +123,36 @@ def normalize_for_ui(data):
     d.setdefault("notes", [])
     d.setdefault("platforms", [])
     d.setdefault("failedPlatforms", [])
+    d.setdefault("programOptions", [])
+    d.setdefault("hasAuthoritativeAdmissionHistory", False)
+    d.setdefault("canPredict", False)
+    d.setdefault("dataQuality", "unknown")
+    d.setdefault("fieldSources", {})
+    d.setdefault("admissionEvidence", [])
+    d.setdefault("admissionEvidenceSummary", {})
+    d.setdefault("predictionBasis", "none")
 
     si = d.setdefault("schoolInfo", {})
     si.setdefault("schoolLevel", "未知")
     si.setdefault("department", "未知")
     si.setdefault("pushRatioDesc", "")
+    si.setdefault("plannedEnrollment", None)
+    si.setdefault("plannedEnrollmentText", "")
+    si.setdefault("sourceAuthority", "")
+    si.setdefault("sourceUrl", "")
+    si.setdefault("schoolLevelSource", "")
+    si.setdefault("schoolLevelConfidence", "")
+    si.setdefault("schoolLevelTags", [])
+    si.setdefault("officialChannels", [])
+    si.setdefault("admissionDataChannels", [])
     d["schoolInfo"] = si
+
+    match_info = d.setdefault("matchInfo", {})
+    match_info.setdefault("mode", "fuzzy")
+    match_info.setdefault("requested", {})
+    match_info.setdefault("matched", None)
+    match_info.setdefault("isExact", False)
+    d["matchInfo"] = match_info
 
     memory = d.setdefault("memory", {})
     memory.setdefault("summary", "")

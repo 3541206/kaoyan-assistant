@@ -1,5 +1,5 @@
 // media-scraper.mjs — 8 平台真实媒体数据抓取（纯 Node.js ESM，零外部依赖）
-// 每个平台返回 { score: 0-100, source: 'real'|'simulated', raw: {...} }
+// 每个平台返回 { score: 0-100, source: 'real'|'search-fallback'|'failed', raw: {...} }
 // 评分公式完整参考原 exam-forecast-system 预测系统
 
 const DEFAULT_HEADERS = {
@@ -16,8 +16,120 @@ function hashString(str) {
 	return Math.abs(h)
 }
 
+function parseCount(text) {
+	return Number.parseInt(String(text || "").replace(/[,\s，]/g, ""), 10) || 0
+}
+
+function looksBlocked(engine, html, url = "") {
+	if (url.includes("/antispider/")) return true
+	const blockedPatterns = [
+		/百度安全验证/,
+		/请输入验证码/,
+		/网络不给力，请稍后重试/,
+		/id=["']?b_captcha/i,
+		/Our systems have detected unusual traffic/i,
+	]
+	return blockedPatterns.some((pattern) => pattern.test(html))
+}
+
+function extractSearchCount(html, site = "") {
+	const patterns = [
+		/百度为您找到相关结果约?\s*([\d,，]+)\s*个/,
+		/找到相关结果约?\s*([\d,，]+)\s*个/,
+		/为您找到相关结果约?\s*([\d,，]+)\s*个/,
+		/找到约?\s*([\d,，]+)\s*(?:个|条)/,
+		/搜狗已为您找到约?\s*([\d,，]+)\s*条/,
+		/找到\s*([\d,，]+)\s*条结果/,
+	]
+	for (const pattern of patterns) {
+		const match = html.match(pattern)
+		const count = match ? parseCount(match[1]) : 0
+		if (count > 0) return { count, source: "declared", resultBlocks: 0 }
+	}
+
+	const resultBlocks = [
+		...(html.match(/class="[^"]*(?:result|c-container|result-op|vrwrap)[^"]*"/g) || []),
+		...(html.match(/class=["'][^"']*b_algo[^"']*["']/g) || []),
+		...(html.match(/data-click=["'][^"']*["']/g) || []),
+	].length
+	if (resultBlocks > 0) {
+		return { count: resultBlocks * 1000, source: "result-blocks", resultBlocks }
+	}
+
+	if (site) {
+		const domain = site.replace(/^www\./, "").replace(/\./g, "\\.")
+		const domainHits = (html.match(new RegExp(domain, "gi")) || []).length
+		if (domainHits >= 2) {
+			return { count: domainHits * 800, source: "domain-hits", resultBlocks: domainHits }
+		}
+	}
+	return { count: 0, source: "none", resultBlocks: 0 }
+}
+
+function scoreFromCount(count, scale = 12, floor = 0) {
+	if (!count || count <= 0) return 0
+	return Math.min(100, Math.round(Math.log10(Math.max(1, count)) * scale + floor))
+}
+
+async function fetchSearchFallback(platform, keyword, site, directError = "", options = {}) {
+	if (options.signal?.aborted) {
+		return failedScore(platform, `${directError || "direct failed"}; media timeout`)
+	}
+	const query = site ? `site:${site} ${keyword}` : keyword
+	const engines = [
+		{
+			name: "baidu",
+			url: `https://www.baidu.com/s?wd=${encodeURIComponent(query)}`,
+			referer: "https://www.baidu.com/",
+		},
+		{
+			name: "sogou",
+			url: `https://www.sogou.com/web?query=${encodeURIComponent(query)}`,
+			referer: "https://www.sogou.com/",
+		},
+		{
+			name: "bing",
+			url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&setmkt=zh-CN`,
+			referer: "https://www.bing.com/",
+		},
+	]
+	const errors = []
+	for (const engine of engines) {
+		try {
+			if (options.signal?.aborted) throw new Error("media timeout")
+			await randDelay()
+			const res = await fetch(engine.url, {
+				headers: { ...DEFAULT_HEADERS, "Accept": "text/html", "Referer": engine.referer },
+				redirect: "follow",
+				signal: options.signal,
+			})
+			if (!res.ok) throw new Error(`${engine.name} HTTP ${res.status}`)
+			const html = await res.text()
+			if (looksBlocked(engine.name, html, res.url)) throw new Error(`${engine.name} blocked`)
+			const parsed = extractSearchCount(html, site)
+			if (parsed.count <= 0) throw new Error(`${engine.name} no search count`)
+			return {
+				score: scoreFromCount(parsed.count, options.scale || 12, options.floor || 0),
+				source: "search-fallback",
+				raw: {
+					engine: engine.name,
+					query,
+					site,
+					resultCount: parsed.count,
+					countSource: parsed.source,
+					resultBlocks: parsed.resultBlocks,
+					directError,
+				},
+			}
+		} catch (e) {
+			errors.push(e.message)
+		}
+	}
+	return failedScore(platform, `${directError || "direct failed"}; fallback failed: ${errors.join(" | ")}`)
+}
+
 // ===== B站 =====
-async function fetchBilibili(keyword) {
+async function fetchBilibili(keyword, options = {}) {
 	try {
 		await randDelay()
 		// 新版搜索API，不需要Cookie也能过
@@ -28,6 +140,7 @@ async function fetchBilibili(keyword) {
 				"Origin": "https://search.bilibili.com",
 				"Referer": "https://search.bilibili.com/",
 			},
+			signal: options.signal,
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const data = await res.json()
@@ -68,7 +181,7 @@ async function fetchBilibili(keyword) {
 }
 
 // ===== 知乎 =====
-async function fetchZhihu(keyword) {
+async function fetchZhihu(keyword, options = {}) {
 	try {
 		await randDelay()
 		const url = `https://www.zhihu.com/api/v4/search_v3?gk_version=zv-130&t=general&q=${encodeURIComponent(keyword)}`
@@ -78,6 +191,7 @@ async function fetchZhihu(keyword) {
 				"x-requested-with": "fetch",
 				"Referer": `https://www.zhihu.com/search?type=content&q=${encodeURIComponent(keyword)}`,
 			},
+			signal: options.signal,
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const data = await res.json()
@@ -94,38 +208,38 @@ async function fetchZhihu(keyword) {
 			raw: { totalResults: totals },
 		}
 	} catch (e) {
-		return failedScore("zhihu", e.message)
+		return fetchSearchFallback("zhihu", keyword, "zhihu.com", e.message, { scale: 12, signal: options.signal })
 	}
 }
 
 // ===== 百度 =====
-async function fetchBaidu(keyword) {
+async function fetchBaidu(keyword, options = {}) {
 	try {
 		await randDelay()
 		const url = `https://www.baidu.com/s?wd=${encodeURIComponent(keyword)}`
-		const res = await fetch(url, { headers: { ...DEFAULT_HEADERS, "Accept": "text/html" } })
+		const res = await fetch(url, { headers: { ...DEFAULT_HEADERS, "Accept": "text/html" }, signal: options.signal })
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const html = await res.text()
 
-		// 提取 "百度为您找到相关结果约 xxx 个"
-		const match = html.match(/百度为您找到相关结果约?\s*([\d,]+)/)
-		const count = match ? Number.parseInt(match[1].replace(/,/g, ""), 10) : 0
+		const parsed = extractSearchCount(html)
+		const count = parsed.count
+		if (count === 0) throw new Error("no search count")
 
 		// 评分：log10(count) * 12，封顶 100
-		const score = Math.min(100, Math.log10(Math.max(1, count)) * 12)
+		const score = scoreFromCount(count, 12)
 
 		return {
-			score: Math.round(score),
+			score,
 			source: "real",
-			raw: { resultCount: count },
+			raw: { resultCount: count, countSource: parsed.source, resultBlocks: parsed.resultBlocks },
 		}
 	} catch (e) {
-		return failedScore("baidu", e.message)
+		return fetchSearchFallback("baidu", keyword, "", e.message, { scale: 12, signal: options.signal })
 	}
 }
 
 // ===== 抖音 =====
-async function fetchDouyin(keyword) {
+async function fetchDouyin(keyword, options = {}) {
 	try {
 		await randDelay()
 		// 抖音搜索页反爬极严，尝试 fetch 后回退
@@ -136,6 +250,7 @@ async function fetchDouyin(keyword) {
 				"Accept": "text/html",
 				"Referer": "https://www.douyin.com/",
 			},
+			signal: options.signal,
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const html = await res.text()
@@ -155,17 +270,17 @@ async function fetchDouyin(keyword) {
 			raw: { videoCount },
 		}
 	} catch (e) {
-		return failedScore("douyin", e.message)
+		return fetchSearchFallback("douyin", keyword, "douyin.com", e.message, { scale: 11, signal: options.signal })
 	}
 }
 
 // ===== 贴吧 =====
-async function fetchTieba(keyword) {
+async function fetchTieba(keyword, options = {}) {
 	try {
 		await randDelay()
 		const kw = `${keyword.replace(/\s+/g, "")}吧`
 		const url = `https://tieba.baidu.com/f?kw=${encodeURIComponent(kw)}`
-		const res = await fetch(url, { headers: { ...DEFAULT_HEADERS, "Accept": "text/html" } })
+		const res = await fetch(url, { headers: { ...DEFAULT_HEADERS, "Accept": "text/html" }, signal: options.signal })
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const html = await res.text()
 
@@ -190,23 +305,23 @@ async function fetchTieba(keyword) {
 			raw: { members, posts },
 		}
 	} catch (e) {
-		return failedScore("tieba", e.message)
+		return fetchSearchFallback("tieba", keyword, "tieba.baidu.com", e.message, { scale: 11, floor: 5, signal: options.signal })
 	}
 }
 
 // ===== 微信 =====
-async function fetchWechat(keyword) {
+async function fetchWechat(keyword, options = {}) {
 	try {
 		await randDelay()
 		const url = `https://weixin.sogou.com/weixin?type=2&query=${encodeURIComponent(keyword)}`
-		const res = await fetch(url, { headers: { ...DEFAULT_HEADERS, "Accept": "text/html" } })
+		const res = await fetch(url, { headers: { ...DEFAULT_HEADERS, "Accept": "text/html" }, signal: options.signal })
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const html = await res.text()
 
 		// 提取结果数
 		let count = 0
-		const match = html.match(/找到约?\s*([\d,]+)\s*条结果/) || html.match(/(\d+)\s*条结果/)
-		if (match) count = Number.parseInt(match[1].replace(/,/g, ""), 10)
+		const parsed = extractSearchCount(html)
+		count = parsed.count
 
 		// 评分：搜狗文章数(60) + 固定巨量(40) — 简化版
 		const sogouScore = Math.min(60, Math.log10(Math.max(1, count)) * 10)
@@ -215,7 +330,7 @@ async function fetchWechat(keyword) {
 		return {
 			score: Math.min(100, score),
 			source: "real",
-			raw: { sogouCount: count },
+			raw: { sogouCount: count, countSource: parsed.source, resultBlocks: parsed.resultBlocks },
 		}
 	} catch (e) {
 		return failedScore("wechat", e.message)
@@ -223,7 +338,7 @@ async function fetchWechat(keyword) {
 }
 
 // ===== 小红书 =====
-async function fetchXiaohongshu(keyword) {
+async function fetchXiaohongshu(keyword, options = {}) {
 	try {
 		await randDelay()
 		const url = `https://www.xiaohongshu.com/search_result?keyword=${encodeURIComponent(keyword)}`
@@ -233,6 +348,7 @@ async function fetchXiaohongshu(keyword) {
 				"Accept": "text/html",
 				"Referer": "https://www.xiaohongshu.com/",
 			},
+			signal: options.signal,
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const html = await res.text()
@@ -268,12 +384,12 @@ async function fetchXiaohongshu(keyword) {
 			raw: { noteCount, totalLike },
 		}
 	} catch (e) {
-		return failedScore("xiaohongshu", e.message)
+		return fetchSearchFallback("xiaohongshu", keyword, "xiaohongshu.com", e.message, { scale: 11, signal: options.signal })
 	}
 }
 
 // ===== QQ群 =====
-async function fetchQQqun(keyword) {
+async function fetchQQqun(keyword, options = {}) {
 	try {
 		await randDelay()
 		// 用搜狗web搜"QQ群 关键词"，不用weixin子域名避免验证码
@@ -282,6 +398,7 @@ async function fetchQQqun(keyword) {
 		const res = await fetch(url, {
 			headers: { ...DEFAULT_HEADERS, "Accept": "text/html" },
 			redirect: "follow",
+			signal: options.signal,
 		})
 		if (!res.ok) throw new Error(`HTTP ${res.status}`)
 		const html = await res.text()
@@ -320,18 +437,29 @@ function failedScore(platform, error) {
 }
 
 // ===== 主入口 =====
-export async function fetchMediaHeat(school, major) {
+export async function fetchMediaHeat(school, major, options = {}) {
 	const keyword = `${school} ${major} 考研`
 
+	const timeoutMs = Number(options.timeoutMs || 0)
+	const controller = options.signal ? null : new AbortController()
+	const signal = options.signal || controller.signal
+	let timer = null
+	if (timeoutMs > 0 && controller) {
+		timer = setTimeout(() => controller.abort(), timeoutMs)
+		if (timer.unref) timer.unref()
+	}
+	const fetchOptions = { signal }
+
+	try {
 	const results = await Promise.allSettled([
-		fetchBilibili(keyword),
-		fetchZhihu(keyword),
-		fetchBaidu(keyword),
-		fetchDouyin(keyword),
-		fetchTieba(keyword),
-		fetchWechat(keyword),
-		fetchXiaohongshu(keyword),
-		fetchQQqun(keyword),
+		fetchBilibili(keyword, fetchOptions),
+		fetchZhihu(keyword, fetchOptions),
+		fetchBaidu(keyword, fetchOptions),
+		fetchDouyin(keyword, fetchOptions),
+		fetchTieba(keyword, fetchOptions),
+		fetchWechat(keyword, fetchOptions),
+		fetchXiaohongshu(keyword, fetchOptions),
+		fetchQQqun(keyword, fetchOptions),
 	])
 
 	const platformsRaw = {
@@ -390,6 +518,9 @@ export async function fetchMediaHeat(school, major) {
 		failedPlatforms,
 		platforms,
 		keyword,
+	}
+	} finally {
+		if (timer) clearTimeout(timer)
 	}
 }
 

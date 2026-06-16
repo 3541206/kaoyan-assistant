@@ -6,6 +6,8 @@ import { readFileSync, existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { fetchMediaHeat } from "./media-scraper.mjs"
+import { resolveSchoolLevel, buildOfficialChannels, buildAdmissionDataChannels } from "./school-metadata.mjs"
+import { findAdmissionEvidence, buildHistoryFromAdmissionEvidence } from "./admission-evidence.mjs"
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -13,7 +15,7 @@ const __dirname = dirname(__filename)
 // ===== 参数解析 =====
 function parseArgs(argv) {
 	const args = argv.slice(2)
-	const options = { help: false, school: "", major: "", majorCode: "", session: "27届", data: "", json: false }
+	const options = { help: false, school: "", major: "", majorCode: "", session: "27届", data: "", json: false, matchMode: "fuzzy", degreeType: "", includeMedia: true, mediaTimeoutMs: 12000 }
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]
 		if (arg === "--help" || arg === "-h") {
@@ -28,6 +30,14 @@ function parseArgs(argv) {
 			options.session = args[++i] || "27届"
 		} else if (arg === "--data" || arg === "-d") {
 			options.data = args[++i] || ""
+		} else if (arg === "--match-mode") {
+			options.matchMode = args[++i] || "fuzzy"
+		} else if (arg === "--degree-type") {
+			options.degreeType = args[++i] || ""
+		} else if (arg === "--no-media") {
+			options.includeMedia = false
+		} else if (arg === "--media-timeout-ms") {
+			options.mediaTimeoutMs = Number(args[++i] || 12000)
 		} else if (arg === "--json" || arg === "-j") {
 			options.json = true
 		} else if (!arg.startsWith("-") && !options.school) {
@@ -41,6 +51,8 @@ function parseArgs(argv) {
 		options.majorCode = options.major
 		options.major = ""
 	}
+	options.matchMode = options.matchMode === "exact" ? "exact" : "fuzzy"
+	options.degreeType = normalizeDegreeType(options.degreeType)
 	return options
 }
 
@@ -57,6 +69,10 @@ function showHelp() {
   -c, --major-code <代码>  学科代码精确匹配（如：071000）
   -e, --session <届数>   目标届数（默认：27届）
   -d, --data <文件>      外部真实数据 JSON 文件路径
+  --match-mode <模式>    匹配模式：exact 精确 / fuzzy 模糊（默认 fuzzy）
+  --degree-type <类型>   学位类型：academic 学硕 / professional 专硕
+  --no-media            跳过媒体热度抓取，仅返回权威招生/录取数据
+  --media-timeout-ms <毫秒> 媒体热度抓取超时（默认 12000）
   -j, --json             输出结构化 JSON（便于程序解析）
   -h, --help             显示帮助信息
 
@@ -94,6 +110,50 @@ function normalize(str) {
 	return String(str).replace(/\s+/g, "").toLowerCase()
 }
 
+function normalizeSchoolKey(str) {
+	return normalize(str)
+		.replace(/[（(]\s*北京\s*[）)]/g, "北京")
+		.replace(/[（(]\s*华东\s*[）)]/g, "华东")
+		.replace(/[（(]\s*武汉\s*[）)]/g, "武汉")
+		.replace(/[（）()]/g, "")
+}
+
+function schoolCampusQualifier(str) {
+	const value = normalize(str)
+	const match = value.match(/[（(]\s*(北京|华东|武汉)\s*[）)]/)
+	if (match) return match[1]
+	for (const suffix of ["北京", "华东", "武汉"]) {
+		if (value.endsWith(suffix)) return suffix
+	}
+	return ""
+}
+
+function normalizeDegreeType(value) {
+	const v = normalize(value)
+	if (!v) return ""
+	if (v === "academic" || v.includes("学硕") || v.includes("学术")) return "academic"
+	if (v === "professional" || v.includes("专硕") || v.includes("专业")) return "professional"
+	return ""
+}
+
+function formatDegreeType(value) {
+	const normalized = normalizeDegreeType(value)
+	if (normalized === "academic") return "学硕"
+	if (normalized === "professional") return "专硕"
+	return ""
+}
+
+function getProfileDegreeType(profile) {
+	return normalizeDegreeType(profile?.degreeType || profile?.MajorDegreeType || profile?.degree || "")
+}
+
+function selectProfile(candidates, degreeType) {
+	const list = Array.isArray(candidates) ? candidates : (candidates ? [candidates] : [])
+	if (!list.length) return null
+	if (!degreeType) return list[0]
+	return list.find((profile) => getProfileDegreeType(profile) === degreeType) || null
+}
+
 /** 构建双层索引：school → major → profile，同时按 majorCode 索引 */
 function buildIndex(db) {
 	if (!Array.isArray(db)) return null
@@ -108,7 +168,9 @@ function buildIndex(db) {
 		if (!index.bySchoolMajor.has(sNorm)) {
 			index.bySchoolMajor.set(sNorm, new Map())
 		}
-		index.bySchoolMajor.get(sNorm).set(mNorm, p)
+		const majorMap = index.bySchoolMajor.get(sNorm)
+		if (!majorMap.has(mNorm)) majorMap.set(mNorm, [])
+		majorMap.get(mNorm).push(p)
 
 		// majorCode 索引（兼容 4/6 位，存原始值和截断值）
 		const code = String(p.majorCode || "")
@@ -123,27 +185,37 @@ function buildIndex(db) {
 }
 
 /** 基于索引的精确+模糊查找，优先学科代码，避免短词子串误匹配 */
-function searchProfile(index, school, major, majorCode) {
+function searchProfile(index, school, major, majorCode, options = {}) {
 	if (!index) return null
 	const ns = normalize(school)
 	const nm = normalize(major)
+	const matchMode = options.matchMode === "exact" ? "exact" : "fuzzy"
+	const degreeType = normalizeDegreeType(options.degreeType)
+	const schoolMatches = (candidateSchool) => {
+		const requestedKey = normalizeSchoolKey(school)
+		const candidateKey = normalizeSchoolKey(candidateSchool)
+		const requestedCampus = schoolCampusQualifier(school)
+		const candidateCampus = schoolCampusQualifier(candidateSchool)
+		if (matchMode === "exact") return candidateKey === requestedKey
+		if (candidateKey === requestedKey) return true
+		if (candidateCampus && !requestedCampus) return false
+		if (requestedCampus && candidateCampus && requestedCampus !== candidateCampus) return false
+		return candidateKey.includes(requestedKey) || requestedKey.includes(candidateKey)
+	}
 
 	// 1. 学科代码精确匹配（最高优先级）
 	if (majorCode) {
 		const codeStr = String(majorCode).trim()
 		const candidates = index.byMajorCode.get(codeStr)
 		if (candidates) {
-			for (const p of candidates) {
-				const schoolMatch = normalize(p.school) === ns || ns.includes(normalize(p.school)) || normalize(p.school).includes(ns)
-				if (schoolMatch) return p
-			}
+			return selectProfile(candidates.filter((p) => schoolMatches(p.school)), degreeType)
 		}
 	}
 
 	// 2. 按学校名找到子索引
 	let majorMap = null
 	for (const [sKey, mMap] of index.bySchoolMajor) {
-		if (sKey === ns || sKey.includes(ns) || ns.includes(sKey)) {
+		if (schoolMatches(sKey)) {
 			majorMap = mMap
 			break
 		}
@@ -152,29 +224,36 @@ function searchProfile(index, school, major, majorCode) {
 
 	// 3. 专业名称精确匹配
 	if (majorMap.has(nm)) {
-		return majorMap.get(nm)
+		return selectProfile(majorMap.get(nm), degreeType)
 	}
+	if (matchMode === "exact") return null
 
 	// 4. 模糊匹配：为避免 "生物学" 误匹配 "古生物学与地层学"，
 	//    短词（<=4 字符）仅接受精确匹配或完整词边界匹配；长词允许子串包含。
 	const entries = [...majorMap.entries()]
 
 	// 4a. query 包含 record（如用户输入更长）
-	for (const [mKey, p] of entries) {
-		if (nm.includes(mKey)) return p
+	for (const [mKey, profiles] of entries) {
+		if (nm.includes(mKey)) {
+			const selected = selectProfile(profiles, degreeType)
+			if (selected) return selected
+		}
 	}
 
 	// 4b. record 包含 query，仅当 query 长度 >= 5 时允许，防止短词误触
 	if (nm.length >= 5) {
-		for (const [mKey, p] of entries) {
-			if (mKey.includes(nm)) return p
+		for (const [mKey, profiles] of entries) {
+			if (mKey.includes(nm)) {
+				const selected = selectProfile(profiles, degreeType)
+				if (selected) return selected
+			}
 		}
 	}
 
 	// 4c. 短词（<=4字符）的边界匹配：要求 query 在 record 中作为独立语义单元出现
 	//     简单判断：query 前一个字或后一个字不能是汉字（避免嵌入更长词中）
 	if (nm.length <= 4 && nm.length >= 2) {
-		for (const [mKey, p] of entries) {
+		for (const [mKey, profiles] of entries) {
 			const idx = mKey.indexOf(nm)
 			if (idx === -1) continue
 			const before = idx > 0 ? mKey[idx - 1] : ""
@@ -182,7 +261,8 @@ function searchProfile(index, school, major, majorCode) {
 			// 前后字符均非常见中文字符（表示独立词边界）
 			const isHan = (ch) => /[\u4e00-\u9fa5]/.test(ch)
 			if ((!before || !isHan(before)) && (!after || !isHan(after))) {
-				return p
+				const selected = selectProfile(profiles, degreeType)
+				if (selected) return selected
 			}
 		}
 	}
@@ -355,32 +435,40 @@ function generatePlatformData(baseHeat) {
 	]
 }
 
-function generateFactors(school, major, isReal, isEnriched, baseHeat, department) {
+function generateFactors({
+	school,
+	major,
+	isReal,
+	isEnriched,
+	canPredict,
+	department,
+	schoolLevel,
+	degreeTypeLabel,
+	pushRatioDesc,
+	mediaSuccessCount,
+	mediaFailedPlatforms,
+}) {
 	const factors = []
-	const isBiology = major.includes("生物") || major.includes("生态") || major.includes("生化")
-	const isBusiness = major.includes("金融") || major.includes("管理") || major.includes("会计")
-	const isScience = major.includes("计算机") || major.includes("数学") || major.includes("物理")
-	const dept = department || (isBiology ? "生命科学学院" : isBusiness ? "经济管理学院" : isScience ? "计算机科学与技术学院" : "相关学院")
-	const level = "985"
-	const degreeType = "学硕"
-
-	factors.push({ icon: "学科", title: `${school} ${major}`, desc: `${dept} ${degreeType} | ${level}` })
+	const profileParts = [department, degreeTypeLabel, schoolLevel].filter(Boolean)
+	factors.push({
+		icon: "学科",
+		title: `${school} ${major}`,
+		desc: profileParts.length ? profileParts.join(" | ") : "未查询到完整项目信息",
+	})
 
 	if (isReal) {
 		factors.push({ icon: "数据", title: "数据来源", desc: "基于真实录取历史与官方招生数据" })
-	} else if (isEnriched) {
-		factors.push({ icon: "数据", title: "数据来源", desc: "统计推断模型（基于同层次同专业历史分布生成）" })
+	} else if (isEnriched && canPredict) {
+		factors.push({ icon: "数据", title: "数据来源", desc: "基于可核验录取历史生成补充判断" })
 	} else {
-		factors.push({ icon: "数据", title: "数据来源", desc: "模拟数据（院校未录入真实数据库）" })
+		factors.push({ icon: "数据", title: "数据来源", desc: "缺少权威录取历史，不生成报录比、复试线等推断结论" })
 	}
 
-	factors.push({ icon: "竞争", title: "报录比", desc: "近年报录比维持在合理区间" })
-	factors.push({ icon: "推免", title: "推免比例", desc: "推免约 25%，统考名额相对充足" })
-	factors.push({ icon: "百度", title: "百度搜索热度", desc: `百度搜索结果约 ${(8_000_000 + hashString(school + major) % 5_000_000).toLocaleString()} 条` })
-	factors.push({ icon: "B站", title: "B站备考内容活跃", desc: "相关视频播放量约 120~180 万" })
-	factors.push({ icon: "贴吧", title: "贴吧社群规模", desc: `贴吧关注 ${(8_000 + hashString(school) % 10_000).toLocaleString()} 人` })
-	factors.push({ icon: "趋势", title: "热度上升", desc: "近期各平台搜索量呈上升趋势" })
-	factors.push({ icon: "宏观", title: "全国趋势", desc: "预计下年全国考研人数约 405 万" })
+	factors.push({ icon: "推免", title: "推免比例", desc: pushRatioDesc || "未查询到权威推免比例" })
+	if ((mediaSuccessCount || 0) > 0) {
+		const failedText = mediaFailedPlatforms?.length ? `，失败平台已忽略：${mediaFailedPlatforms.join("、")}` : ""
+		factors.push({ icon: "媒体", title: "媒体热度", desc: `成功抓取 ${mediaSuccessCount}/8 个平台${failedText}` })
+	}
 	return factors
 }
 
@@ -394,9 +482,194 @@ function getHeatLevel(score) {
 	return { label: "冷门", color: "🟢" }
 }
 
+function buildSourceAuthority(profile, notes, dataSource) {
+	const noteText = (notes || []).join(" ")
+	const urlMatch = noteText.match(/https?:\/\/[^\s，,）)】]+/i)
+	if (urlMatch) {
+		const url = urlMatch[0].replace(/[。；;]+$/, "")
+		return {
+			label: url.includes("yz.chsi.com.cn") ? "中国研究生招生信息网" : "招生单位研究生招生网",
+			url,
+		}
+	}
+	if (dataSource.includes("官方招生目录库")) {
+		return { label: "招生单位研究生招生网/中国研究生招生信息网硕士专业目录", url: "https://yz.chsi.com.cn/zsml/" }
+	}
+	if (profile?.source === "handebook_supplement") {
+		return { label: "待招生单位官网/中国研究生招生信息网核验", url: "https://yz.chsi.com.cn/zsml/" }
+	}
+	return { label: "招生单位官方招生信息", url: "" }
+}
+
+function formatSourceAuthority(sourceAuthority) {
+	if (!sourceAuthority?.label) return ""
+	return sourceAuthority.url ? `${sourceAuthority.label}（${sourceAuthority.url}）` : sourceAuthority.label
+}
+
+function normalizeSchoolNotes(notes, sourceAuthority, dataSource) {
+	const normalized = [...new Set((notes || []).filter(Boolean))]
+	const authorityText = formatSourceAuthority(sourceAuthority)
+	if (authorityText && !normalized.some((note) => note.includes("权威来源"))) {
+		normalized.unshift(`官方核验渠道：${authorityText}`)
+	}
+	if (dataSource.includes("handebook") && !normalized.some((note) => note.includes("handebook") && note.includes("补充"))) {
+		normalized.push("补充说明：handebook 公开接口仅用于考试科目、计划招生字段，不作为录取人数、推免比例、复试线权威来源")
+	}
+	return normalized
+}
+
+function buildMatchInfo(requestedSchool, requestedMajor, profile, opts) {
+	const requestedMajorCode = String(opts.majorCode || "").trim()
+	const matched = profile ? {
+		school: profile.school || "",
+		major: profile.major || "",
+		majorCode: profile.majorCode || "",
+		department: profile.department || "",
+		degreeType: getProfileDegreeType(profile),
+		degreeTypeLabel: formatDegreeType(profile.degreeType),
+	} : null
+	const requestedDegreeType = normalizeDegreeType(opts.degreeType)
+	const isExact = !!matched
+		&& normalize(requestedSchool) === normalize(matched.school)
+		&& (!requestedMajor || normalize(requestedMajor) === normalize(matched.major))
+		&& (!requestedMajorCode || requestedMajorCode === String(matched.majorCode || ""))
+		&& (!requestedDegreeType || requestedDegreeType === matched.degreeType)
+	return {
+		mode: opts.matchMode === "exact" ? "exact" : "fuzzy",
+		requested: {
+			school: requestedSchool,
+			major: requestedMajor,
+			majorCode: requestedMajorCode,
+			degreeType: requestedDegreeType,
+			degreeTypeLabel: formatDegreeType(requestedDegreeType),
+		},
+		matched,
+		isExact,
+	}
+}
+
+function buildFieldSources({
+	profile,
+	dataSource,
+	sourceAuthority,
+	matchInfo,
+	schoolLevel,
+	schoolLevelInfo,
+	department,
+	plannedEnrollmentText,
+	programOptions,
+	hasAuthoritativeAdmissionHistory,
+	predictionBasis,
+	admissionEvidenceSummary,
+	canPredict,
+	mediaSuccessCount,
+	mediaFailedPlatforms,
+}) {
+	const authorityText = formatSourceAuthority(sourceAuthority) || dataSource || "未知来源"
+	const usesEvidenceHistory = predictionBasis === "official_evidence_extracted"
+	const isSupplement = profile?.source === "handebook_supplement" || profile?.sourceKind === "plan_only" || (programOptions || []).length > 0
+	const planConfidence = isSupplement ? "supplement" : "medium"
+	const planNote = isSupplement
+		? "招生计划、考试科目等字段来自补充源，需以研招网或招生单位官网核验"
+		: "来自本地招生目录命中结果，仍建议以官方目录复核"
+	return {
+		match: {
+			source: matchInfo?.requested?.majorCode ? "专业代码优先匹配" : "院校/专业名称匹配",
+			confidence: matchInfo?.isExact ? "high" : "medium",
+			note: matchInfo?.isExact ? "请求条件与命中结果一致" : "存在同名专业或多院系候选，请以上方选中项目为准",
+		},
+		majorCode: {
+			source: authorityText,
+			confidence: profile?.majorCode ? planConfidence : "unknown",
+			note: profile?.majorCode ? planNote : "未查询到专业代码",
+		},
+		schoolLevel: {
+			source: schoolLevelInfo?.source || "本地院校层次映射",
+			confidence: schoolLevelInfo?.confidence || (schoolLevel && !["未知", "未确认"].includes(schoolLevel) ? "medium" : "unknown"),
+			note: schoolLevelInfo?.tags?.length ? `分类标签：${schoolLevelInfo.tags.join("、")}` : "院校层次建议以教育部和学校官方信息复核",
+		},
+		department: {
+			source: authorityText,
+			confidence: department && !["未知", "相关学院"].includes(department) ? planConfidence : "unknown",
+			note: department ? planNote : "未查询到院系",
+		},
+		plannedEnrollment: {
+			source: authorityText,
+			confidence: plannedEnrollmentText ? planConfidence : "unknown",
+			note: plannedEnrollmentText ? planNote : "未查询到计划招生",
+		},
+		examSubjects: {
+			source: authorityText,
+			confidence: profile?.examSubjects?.length ? planConfidence : "unknown",
+			note: profile?.examSubjects?.length ? planNote : "未查询到考试科目",
+		},
+		pushRatio: {
+			source: hasAuthoritativeAdmissionHistory ? authorityText : "未查询到权威来源",
+			confidence: hasAuthoritativeAdmissionHistory ? "high" : "unknown",
+			note: hasAuthoritativeAdmissionHistory ? "来自可核验录取历史字段" : "不使用默认推免比例，不确定则显示不确定",
+		},
+		admissionHistory: {
+			source: hasAuthoritativeAdmissionHistory ? authorityText : usesEvidenceHistory ? "学校官网/研招网页面自动提取" : "未查询到权威录取历史",
+			confidence: hasAuthoritativeAdmissionHistory ? "high" : usesEvidenceHistory ? "medium" : "unavailable",
+			note: hasAuthoritativeAdmissionHistory
+				? "用于录取热度和预测"
+				: usesEvidenceHistory
+					? "来源页面可信，但数字为程序自动抽取，需人工复核"
+					: admissionEvidenceSummary?.total
+						? "已找到官方来源页面，但未形成连续两年完整指标"
+						: "需要复试名单、拟录取名单、复试线或报录比公告",
+		},
+		prediction: {
+			source: canPredict ? usesEvidenceHistory ? "基于官网自动提取指标的趋势计算" : "基于权威录取历史的趋势计算" : "未生成",
+			confidence: canPredict ? usesEvidenceHistory ? "low" : "derived" : "unavailable",
+			note: canPredict
+				? usesEvidenceHistory ? "预测可信度较低；建议打开来源页面逐项核验后再使用" : "预测值不是官方结论，仅作为趋势参考"
+				: "缺少连续两年完整录取历史，不生成报考人数、报录比和复试线预测",
+		},
+		mediaHeat: {
+			source: "实时媒体抓取",
+			confidence: mediaSuccessCount > 0 ? "realtime" : "unavailable",
+			note: mediaSuccessCount > 0
+				? `成功 ${mediaSuccessCount}/8 平台${mediaFailedPlatforms?.length ? `，失败：${mediaFailedPlatforms.join("、")}` : ""}`
+				: "媒体平台抓取失败或超时",
+		},
+	}
+}
+
+async function attachPlanOptions(profile, school, major, options = {}) {
+	if (!profile) return profile
+	if (Array.isArray(profile.programOptions) && profile.programOptions.length > 0) return profile
+	try {
+		const { fetchHandebookProfile } = await import("./auth/handebook-provider.mjs")
+		const planProfile = await fetchHandebookProfile(school, major || profile.major || "", options)
+		if (!planProfile) return profile
+		profile.programOptions = planProfile.programOptions || []
+		const targetDegree = getProfileDegreeType(profile)
+		const matchingProgram = profile.programOptions.find((p) => {
+			if (targetDegree && p.degreeType !== targetDegree) return false
+			if (profile.majorCode && p.majorCode !== profile.majorCode) return false
+			return true
+		}) || profile.programOptions.find((p) => !targetDegree || p.degreeType === targetDegree) || profile.programOptions[0]
+		if (matchingProgram) {
+			profile.department = matchingProgram.department || profile.department
+			profile.plannedEnrollment = matchingProgram.plannedEnrollment ?? profile.plannedEnrollment
+			profile.plannedEnrollmentText = matchingProgram.plannedEnrollmentText || profile.plannedEnrollmentText
+			profile.researchDirection = matchingProgram.researchDirection || profile.researchDirection
+			profile.degreeType = matchingProgram.degreeType || profile.degreeType
+			profile.degreeTypeLabel = matchingProgram.degreeTypeLabel || profile.degreeTypeLabel
+			profile.learningWay = matchingProgram.learningWay || profile.learningWay
+			profile.universityCode = matchingProgram.universityCode || profile.universityCode
+		}
+		return profile
+	} catch (e) {
+		console.log(`[DataSource] 招生项目补充失败: ${e.message}`)
+		return profile
+	}
+}
+
 /** 按严格优先级解析 profile：REAL > ENRICHED > SIMULATED */
 async function resolveProfile(opts) {
-	const { school, major, majorCode, data: dataPath } = opts
+	const { school, major, majorCode, data: dataPath, matchMode = "fuzzy", degreeType = "" } = opts
 	let profile = null
 	let level = "SIMULATED"
 	let dataSource = "模拟数据（院校未录入真实数据库）"
@@ -406,7 +679,7 @@ async function resolveProfile(opts) {
 		const db = loadJson(dataPath)
 		if (db) {
 			const index = buildIndex(db)
-			profile = searchProfile(index, school, major, majorCode)
+			profile = searchProfile(index, school, major, majorCode, { matchMode, degreeType })
 			if (profile) {
 				level = "REAL"
 				dataSource = "外部JSON（真实命中）"
@@ -420,10 +693,11 @@ async function resolveProfile(opts) {
 	const builtinDb = loadJson(builtinPath)
 	if (builtinDb) {
 		const index = buildIndex(builtinDb)
-		profile = searchProfile(index, school, major, majorCode)
+		profile = searchProfile(index, school, major, majorCode, { matchMode, degreeType })
 		if (profile) {
 			level = "REAL"
-			dataSource = "内置数据库（官方录取历史·真实命中）"
+			dataSource = "官方招生目录库（招生单位研招网/研招网专业目录·本地命中）"
+			profile = await attachPlanOptions(profile, school, major, { matchMode, degreeType, majorCode })
 			return { profile, level, dataSource }
 		}
 	}
@@ -463,44 +737,21 @@ async function resolveProfile(opts) {
 	// 4. handebook 公开数据（真实考试科目+招生人数，免费）
 	try {
 		const { fetchHandebookProfile } = await import("./auth/handebook-provider.mjs")
-		const hbProfile = await fetchHandebookProfile(school, major || "")
+		const hbProfile = await fetchHandebookProfile(school, major || "", { matchMode, degreeType, majorCode })
 		if (hbProfile && hbProfile.examSubjects && hbProfile.examSubjects.length > 0) {
 			profile = hbProfile
-			level = "REAL"
-			dataSource = "handebook.com（真实考试科目+招生人数·公开API）"
-			const planned = profile.history[0]?.admitted || 0
-			profile.history = [{
-					year: "2025",
-					applicants: 0,
-					admitted: planned,
-					ratio: 0,
-					cutScore: 0,
-					note: `计划招生 ${planned} 人 | 报录比和复试线需查阅官网`
-				}]
+			level = "PLAN"
+			dataSource = "招生计划补充数据（handebook公开接口；需以研招网/招生单位官网核验）"
+			profile.history = []
 
 			// 如果有呱呱严选真实数据，用真实复试线/复录比覆盖模拟数据
 			if (ggyxRealHistory && ggyxRealHistory.length > 0) {
 				console.log(`[DataSource] 用呱呱严选真实数据覆盖 ${ggyxRealHistory.length} 年数据...`)
-				for (const real of ggyxRealHistory) {
-					const existing = profile.history.find((h) => h.year === real.year)
-					if (existing) {
-						// 覆盖真实值
-						if (real.cutScore) existing.cutScore = real.cutScore
-						if (real.applicants) existing.applicants = real.applicants
-						if (real.admitted) existing.admitted = real.admitted
-						if (real.ratio) existing.ratio = real.ratio
-						existing.note = "呱呱严选真实数据"
-					} else {
-						// 添加新记录
-						profile.history.push({
-							...real,
-							note: "呱呱严选真实数据",
-						})
-					}
-				}
+				profile.history = ggyxRealHistory.map((real) => ({ ...real, note: "呱呱严选真实数据" }))
 				// 重新排序
 				profile.history.sort((a, b) => Number(a.year) - Number(b.year))
-				dataSource = "handebook+呱呱严选（真实考试科目+真实复试线·混合数据源）"
+				level = "REAL"
+				dataSource = "handebook补充考试科目 + 呱呱严选补充复试数据（仍需官网核验）"
 			}
 
 			return { profile, level, dataSource }
@@ -521,6 +772,8 @@ async function runForecast(opts) {
 	if (silent) console.log = () => {}
 
 	let { school, major, session } = opts
+	const requestedSchool = school
+	const requestedMajor = major
 	const sessionYearMatch = session.match(/(\d+)/)
 	const targetYear = sessionYearMatch ? 2000 + Number.parseInt(sessionYearMatch[1]) : 2027
 
@@ -545,15 +798,27 @@ async function runForecast(opts) {
 	let { profile, level, dataSource } = resolved
 	const isReal = level === "REAL"
 	const isEnriched = level === "ENRICHED"
+	const isPlanOnly = level === "PLAN"
+	const hasProfile = (isReal || isEnriched || isPlanOnly) && profile
 
-	if ((isReal || isEnriched) && profile && !major) {
-		major = profile.major
+	if (hasProfile) {
+		school = profile.school || school
+		major = profile.major || major
 	}
 
 	// 构建统一数据结构
 	let admissionHistory, subjects, schoolNotes, schoolLevel, department, pushRatioDesc
-	if (isReal || isEnriched) {
-		admissionHistory = profile.history.map((h) => ({
+	let plannedEnrollment = null
+	let plannedEnrollmentText = ""
+	let programOptions = []
+	const hasAuthoritativeAdmissionHistory = !!(
+		hasProfile
+		&& profile.hasAuthoritativeAdmissionHistory === true
+		&& Array.isArray(profile.history)
+		&& profile.history.length >= 2
+	)
+	if (hasProfile) {
+		admissionHistory = hasAuthoritativeAdmissionHistory ? profile.history.map((h) => ({
 			year: String(h.year),
 			applicants: h.applicants,
 			admitted: h.admitted,
@@ -561,17 +826,22 @@ async function runForecast(opts) {
 			cutScore: h.reCutScore ?? h.cutScore ?? 300,
 			nationalLine: h.nationalLine,
 			note: h.note,
-		}))
+		})) : []
 		subjects = profile.examSubjects.map((s) => ({
 			code: s.code,
 			name: s.name,
 			type: s.type,
 		}))
 		schoolNotes = profile.notes || []
-		schoolLevel = profile.schoolLevel || "985"
+		schoolLevel = profile.schoolLevel || "未确认"
 		department = profile.department || "相关学院"
-		const latest = profile.history[profile.history.length - 1]
-		pushRatioDesc = latest.pushRatio ? `推免约 ${Math.round(latest.pushRatio * 100)}%` : "推免比例约 25%"
+		plannedEnrollment = profile.plannedEnrollment ?? null
+		plannedEnrollmentText = profile.plannedEnrollmentText || (plannedEnrollment ? `${plannedEnrollment} 人` : "")
+		programOptions = Array.isArray(profile.programOptions) ? profile.programOptions : []
+		const latest = Array.isArray(profile.history) && profile.history.length > 0 ? profile.history[profile.history.length - 1] : null
+		pushRatioDesc = hasAuthoritativeAdmissionHistory && latest?.pushRatio
+			? `推免约 ${Math.round(latest.pushRatio * 100)}%`
+			: "未查询到权威推免比例"
 	} else {
 		// 无数据 → 不编造，返回空
 		admissionHistory = []
@@ -579,30 +849,64 @@ async function runForecast(opts) {
 		schoolNotes = [`暂未查询到 ${school} ${major} 的录取数据`]
 		schoolLevel = "未知"
 		department = "未知"
-		pushRatioDesc = "暂无数据"
+		pushRatioDesc = "未查询到权威推免比例"
 	}
+	const sourceAuthority = buildSourceAuthority(profile, schoolNotes, dataSource)
+	const schoolLevelInfo = resolveSchoolLevel(school, schoolLevel)
+	schoolLevel = schoolLevelInfo.label
+	const officialChannels = await buildOfficialChannels(school, sourceAuthority.url, {
+		major,
+		majorCode: opts.majorCode || profile?.majorCode || "",
+		schoolCode: profile?.universityCode || programOptions[0]?.universityCode || "",
+	})
+	const admissionDataChannels = await buildAdmissionDataChannels(school, {
+		major,
+		majorCode: opts.majorCode || profile?.majorCode || "",
+		schoolCode: profile?.universityCode || programOptions[0]?.universityCode || "",
+	})
+	const admissionEvidenceResult = await findAdmissionEvidence(school, major, {
+		majorCode: opts.majorCode || profile?.majorCode || "",
+		degreeType: opts.degreeType || profile?.degreeType || "",
+		officialChannels,
+		admissionDataChannels,
+	})
+	const admissionEvidence = admissionEvidenceResult.evidence || []
+	const admissionEvidenceSummary = admissionEvidenceResult.summary || {}
+	const evidenceHistory = buildHistoryFromAdmissionEvidence(admissionEvidence)
+	schoolNotes = normalizeSchoolNotes(schoolNotes, sourceAuthority, dataSource)
+	const matchInfo = buildMatchInfo(requestedSchool, requestedMajor, profile, opts)
 
-	const noDataAvailable = admissionHistory.length === 0
-	const prediction = noDataAvailable
+	const usesEvidencePrediction = !hasAuthoritativeAdmissionHistory && evidenceHistory.length >= 2
+	if (usesEvidencePrediction) {
+		admissionHistory = evidenceHistory
+		dataSource = "学校官网/研招网页面自动提取录取指标（低可信，需人工复核）"
+		schoolNotes.push("预测依据来自学校官网/研招网页面自动提取指标；因不同学校页面格式差异较大，可信度低于人工整理的权威录取历史。")
+	}
+	const predictionBasis = hasAuthoritativeAdmissionHistory ? "authoritative_history" : usesEvidencePrediction ? "official_evidence_extracted" : "none"
+	const canPredict = (hasAuthoritativeAdmissionHistory || usesEvidencePrediction) && admissionHistory.length >= 2
+	const noDataAvailable = !canPredict
+	const prediction = !canPredict
 		? { session: targetYear + "届", year: targetYear, estimatedApplicants: 0, estimatedRatio: 0, estimatedCutScore: 0, heatEstimate: 0 }
 		: predictToSession(admissionHistory, targetYear)
-	const dataHeat = noDataAvailable ? 0 : prediction.heatEstimate
+	const dataHeat = canPredict ? prediction.heatEstimate : 0
 
 	// 抓取媒体热度（数据维度 * 0.65 + 媒体维度 * 0.35）
 	let mediaHeat = 0, mediaSuccessCount = 0, mediaFailedPlatforms = [], mediaPlatforms = []
-	try {
-		const media = await fetchMediaHeat(school, major)
-		mediaHeat = media.mediaHeat
-		mediaSuccessCount = media.successCount
-		mediaFailedPlatforms = media.failedPlatforms || []
-		mediaPlatforms = Object.entries(media.platforms).map(([name, p]) => ({
-			platform: name,
-			score: p.score,
-			source: p.source,
-			weight: p.weight,
-		}))
-	} catch {
-		mediaHeat = 0
+	if (opts.includeMedia !== false) {
+		try {
+			const media = await fetchMediaHeat(school, major, { timeoutMs: opts.mediaTimeoutMs || 12000 })
+			mediaHeat = media.mediaHeat
+			mediaSuccessCount = media.successCount
+			mediaFailedPlatforms = media.failedPlatforms || []
+			mediaPlatforms = Object.entries(media.platforms).map(([name, p]) => ({
+				platform: name,
+				score: p.score,
+				source: p.source,
+				weight: p.weight,
+			}))
+		} catch {
+			mediaHeat = 0
+		}
 	}
 
 	// 推免比例微调数据维度（推免越高 → 统考竞争越激烈 → 热度越高）
@@ -612,22 +916,51 @@ async function runForecast(opts) {
 	const adjustedDataHeat = Math.min(100, dataHeat + pushBonus)
 
 	// 百分制综合热度
-	let compositeHeat = noDataAvailable ? 0 : Math.round(adjustedDataHeat * 0.65 + mediaHeat * 0.35)
+	let compositeHeat = canPredict ? Math.round(adjustedDataHeat * 0.65 + mediaHeat * 0.35) : 0
 
 	// 有真实录取数据的查询加成
-	if (!noDataAvailable && (dataSource.includes("呱呱严选") || dataSource.includes("builtin-db"))) {
+	if (!noDataAvailable && (dataSource.includes("呱呱严选") || dataSource.includes("官方招生目录库") || dataSource.includes("builtin-db"))) {
 		compositeHeat = Math.min(100, compositeHeat + 8)
 	}
 
 	const currentHeat = compositeHeat
 
 	const sessionHistory = generateSessionHistory(currentHeat)
-	const factors = generateFactors(school, major, isReal, isEnriched, currentHeat, department)
-	const confidence = isReal ? 0.78 : isEnriched ? 0.72 : 0.65
-	const trend = "rising"
+	const factors = generateFactors({
+		school,
+		major,
+		isReal,
+		isEnriched,
+		canPredict,
+		department,
+		schoolLevel,
+		degreeTypeLabel: matchInfo?.matched?.degreeTypeLabel || profile?.degreeTypeLabel || "",
+		pushRatioDesc,
+		mediaSuccessCount,
+		mediaFailedPlatforms,
+	})
+	const confidence = canPredict ? (usesEvidencePrediction ? 0.55 : isReal ? 0.78 : isEnriched ? 0.72 : 0.65) : 0
+	const trend = canPredict ? "rising" : "unknown"
 
 	// 输出
-	const heatLevel = getHeatLevel(currentHeat)
+	const heatLevel = canPredict ? getHeatLevel(currentHeat) : { label: "数据不足", color: "⬜" }
+	const fieldSources = buildFieldSources({
+		profile,
+		dataSource,
+		sourceAuthority,
+		matchInfo,
+		schoolLevel,
+		schoolLevelInfo,
+		department,
+		plannedEnrollmentText,
+		programOptions,
+		hasAuthoritativeAdmissionHistory,
+		predictionBasis,
+		admissionEvidenceSummary,
+		canPredict,
+		mediaSuccessCount,
+		mediaFailedPlatforms,
+	})
 
 	console.log("")
 	console.log("=".repeat(70))
@@ -642,7 +975,7 @@ async function runForecast(opts) {
 	console.log(`  媒体热度: ${mediaHeat}/100  (成功 ${mediaSuccessCount}/8 平台${failedPlatformsText})`)
 
 	console.log("")
-	console.log("录取历史:")
+	console.log(canPredict ? "录取历史:" : "录取历史: 暂未查询到权威录取历史")
 	console.log("  年份    报考    录取    报录比    复试线")
 	console.log("  " + "-".repeat(44))
 	for (const h of admissionHistory) {
@@ -651,7 +984,7 @@ async function runForecast(opts) {
 	}
 
 	console.log("")
-	console.log(`${session} 预测:`)
+	console.log(canPredict ? `${session} 预测:` : `${session} 预测: 暂不生成（缺少权威录取历史）`)
 	console.log(`  预计报考人数: ${prediction.estimatedApplicants} 人`)
 	console.log(`  预计报录比: ${prediction.estimatedRatio}:1`)
 	console.log(`  预计复试线: ${prediction.estimatedCutScore} 分`)
@@ -678,15 +1011,19 @@ async function runForecast(opts) {
 	}
 
 	console.log("")
-	console.log("平台热度分布（不含微博）:")
-	for (const p of mediaPlatforms.length > 0 ? mediaPlatforms : generatePlatformData(currentHeat)) {
-		if (p.score === null) {
-			console.log(`  ❌ ${p.platform.padEnd(12)} 抓取失败`)
-		} else {
-			const bar = "█".repeat(Math.max(0, Math.round(p.score / 100 * 20)))
-			const weightText = p.weight ? `(${Math.round(p.weight * 100)}%)` : ""
-			console.log(`  ✅ ${p.platform.padEnd(12)} ${bar} ${p.score} ${weightText}`)
+	if (mediaPlatforms.length > 0) {
+		console.log("平台热度分布（不含微博）:")
+		for (const p of mediaPlatforms) {
+			if (p.score === null) {
+				console.log(`  ❌ ${p.platform.padEnd(12)} 抓取失败`)
+			} else {
+				const bar = "█".repeat(Math.max(0, Math.round(p.score / 100 * 20)))
+				const weightText = p.weight ? `(${Math.round(p.weight * 100)}%)` : ""
+				console.log(`  ✅ ${p.platform.padEnd(12)} ${bar} ${p.score} ${weightText}`)
+			}
 		}
+	} else {
+		console.log("平台热度分布：未抓取到可用平台数据")
 	}
 
 	console.log("")
@@ -710,7 +1047,7 @@ async function runForecast(opts) {
 	const confidencePct = Math.round(confidence * 100)
 	console.log(`综合置信度: ${confidencePct}%`)
 
-	const trendText = trend === "rising" ? "上升" : trend === "falling" ? "下降" : "稳定"
+	const trendText = trend === "rising" ? "上升" : trend === "falling" ? "下降" : trend === "unknown" ? "未知" : "稳定"
 	console.log(`热度等级: ${heatLevel.color} ${heatLevel.label}`)
 	console.log(`整体趋势: ${trendText}`)
 	console.log("")
@@ -726,7 +1063,7 @@ async function runForecast(opts) {
 		}
 		const profile = memory.getUserProfile()
 		if (profile.targetTier?.length > 0 && queriedCount >= 5) {
-			console.log(`🎯 推断目标层次: ${profile.targetTier.map((t) => ({985:"985",211:"211",doubleFirst:"双一流",normal:"普通"}[t]||t)).join("、")}`)
+			console.log(`🎯 历史偏好层次: ${profile.targetTier.map((t) => ({985:"985",211:"211",doubleFirst:"双一流",normal:"普通"}[t]||t)).join("、")}`)
 		}
 		console.log("")
 	}
@@ -780,8 +1117,30 @@ async function runForecast(opts) {
 			source: p.source,
 		})),
 		failedPlatforms: mediaFailedPlatforms,
-		schoolInfo: { schoolLevel, department, pushRatioDesc },
+		schoolInfo: {
+			schoolLevel,
+			department,
+			pushRatioDesc,
+			plannedEnrollment,
+			plannedEnrollmentText,
+			sourceAuthority: sourceAuthority.label,
+			sourceUrl: sourceAuthority.url,
+			schoolLevelSource: schoolLevelInfo.source,
+			schoolLevelConfidence: schoolLevelInfo.confidence,
+			schoolLevelTags: schoolLevelInfo.tags,
+			officialChannels,
+			admissionDataChannels,
+		},
+		admissionEvidence,
+		admissionEvidenceSummary,
+		predictionBasis,
 		notes: schoolNotes,
+		matchInfo,
+		programOptions,
+		fieldSources,
+		hasAuthoritativeAdmissionHistory,
+		canPredict,
+		dataQuality: predictionBasis === "official_evidence_extracted" ? "official_evidence_extracted" : (isPlanOnly || programOptions.length > 0) ? "plan_only" : canPredict ? "admission_history" : "unknown",
 		// 记忆扩展字段
 		memory: {
 			episodeId,
@@ -813,7 +1172,7 @@ function getLevelMin(score) {
 export { resolveProfile, predictToSession, getHeatLevel, runForecast }
 
 // ===== 入口 =====
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (typeof process !== "undefined" && process.argv?.[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	const opts = parseArgs(process.argv)
 	if (opts.help || !opts.school || (!opts.major && !opts.majorCode)) {
 		showHelp()

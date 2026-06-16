@@ -49,6 +49,43 @@ function setCachedUniCode(schoolName, uniCode) {
 	saveCache(cache)
 }
 
+function normalize(str) {
+	return String(str || "").replace(/\s+/g, "").toLowerCase()
+}
+
+function normalizeDegreeType(value) {
+	const v = normalize(value)
+	if (!v) return ""
+	if (v === "academic" || v.includes("学硕") || v.includes("学术")) return "academic"
+	if (v === "professional" || v.includes("专硕") || v.includes("专业")) return "professional"
+	return ""
+}
+
+function inferDegreeTypeFromMajor(major) {
+	const explicit = normalizeDegreeType(major?.MajorDegreeType)
+	if (explicit) return explicit
+	const code = String(major?.MajorCode || "")
+	if (/^\d{6}$/.test(code) && code[2] === "5") return "professional"
+	if (code) return "academic"
+	return ""
+}
+
+function formatDegreeType(value) {
+	const normalized = normalizeDegreeType(value)
+	if (normalized === "academic") return "学硕"
+	if (normalized === "professional") return "专硕"
+	return value || "未确认"
+}
+
+function majorCodeMatches(candidateCode, requestedCode) {
+	const candidate = String(candidateCode || "").trim()
+	const requested = String(requestedCode || "").trim()
+	if (!requested) return true
+	if (!candidate) return false
+	if (candidate === requested) return true
+	return requested.length === 4 && candidate.startsWith(requested)
+}
+
 /**
  * 根据学校名称查找 universityCode（多页搜索 + 缓存）
  */
@@ -75,14 +112,17 @@ async function findUniversityCode(schoolName) {
 }
 
 /**
- * 查找匹配学校的专业（关键优化：使用 universityCode 过滤）
+ * 查找匹配学校的专业候选（关键优化：使用 universityCode 过滤）
  */
-async function findMajor(schoolName, majorName) {
+async function findMajors(schoolName, majorName, options = {}) {
 	const uniCode = await findUniversityCode(schoolName)
 	if (!uniCode) {
 		console.log(`[Handebook] 未找到学校: ${schoolName}`)
-		return null
+		return []
 	}
+	const matchMode = options.matchMode === "exact" ? "exact" : "fuzzy"
+	const requestedDegreeType = normalizeDegreeType(options.degreeType)
+	const requestedMajorCode = String(options.majorCode || "").trim()
 
 	// 先查缓存
 	let majors = getCachedSchoolMajors(uniCode)
@@ -108,17 +148,46 @@ async function findMajor(schoolName, majorName) {
 	}
 
 	// 在缓存的专业列表中匹配
-	const sName = String(majorName).replace(/\s+/g, "")
+	const sName = normalize(majorName)
+	const candidates = []
 	for (const m of majors) {
 		const mName = m.MajorName || ""
-		const nm = mName.replace(/\s+/g, "")
-		if (nm === sName || nm.includes(sName) || sName.includes(nm)) {
-			return m
+		const nm = normalize(mName)
+		if (!majorCodeMatches(m.MajorCode, requestedMajorCode)) continue
+		const currentDegreeType = inferDegreeTypeFromMajor(m)
+		const degreeMatches = !requestedDegreeType || !currentDegreeType || currentDegreeType === requestedDegreeType
+		if (!degreeMatches) continue
+
+		const degreeRank = currentDegreeType === "academic" ? 2 : currentDegreeType === "professional" ? 1 : 0
+		if (requestedMajorCode && !sName) {
+			candidates.push({ score: 120, exactRank: 3, degreeRank, major: m })
+		} else if (requestedMajorCode && (nm === sName || !sName)) {
+			candidates.push({ score: 120, exactRank: 3, degreeRank, major: m })
+		} else if (requestedMajorCode && matchMode === "fuzzy" && sName && (nm.includes(sName) || sName.includes(nm))) {
+			candidates.push({ score: 110, exactRank: 2, degreeRank, major: m })
+		} else if (nm === sName) {
+			candidates.push({ score: 100, exactRank: 2, degreeRank, major: m })
+		} else if (matchMode === "fuzzy" && sName && (nm.includes(sName) || sName.includes(nm))) {
+			candidates.push({ score: nm.startsWith(sName) ? 80 : 60, exactRank: 1, degreeRank, major: m })
 		}
 	}
+	candidates.sort((a, b) => {
+		if (b.score !== a.score) return b.score - a.score
+		if (!requestedDegreeType && b.exactRank !== a.exactRank) return b.exactRank - a.exactRank
+		if (!requestedDegreeType && b.degreeRank !== a.degreeRank) return b.degreeRank - a.degreeRank
+		const bPlan = Number(b.major.MajorPlannedEnrollment) || 0
+		const aPlan = Number(a.major.MajorPlannedEnrollment) || 0
+		return bPlan - aPlan
+	})
+	if (candidates.length > 0) return candidates.map((c) => c.major)
 
 	console.log(`[Handebook] 未找到专业: ${schoolName} ${majorName}`)
-	return null
+	return []
+}
+
+async function findMajor(schoolName, majorName, options = {}) {
+	const majors = await findMajors(schoolName, majorName, options)
+	return majors[0] || null
 }
 
 /**
@@ -150,17 +219,9 @@ function inferSubjectType(code, name) {
 }
 
 /**
- * 获取 handebook 公开数据（考试科目、招生人数等）
+ * 将 handebook 专业记录转为页面可用 Profile。注意：这是招生计划补充数据，不是录取历史。
  */
-export async function fetchHandebookProfile(schoolName, majorName) {
-	console.log(`[Handebook] 查询 ${schoolName} ${majorName} ...`)
-
-	const major = await findMajor(schoolName, majorName)
-	if (!major) return null
-
-	console.log(`[Handebook] 找到: ${major.MajorName} (${major.MajorCode}) ${major.CollegeName} 招生:${major.MajorPlannedEnrollment}`)
-
-	// 获取专业详情
+async function buildHandebookProfile(major, options = {}) {
 	const infoResult = await getMajorInfo(
 		major.UniversityCode,
 		major.CollegeCode,
@@ -184,32 +245,129 @@ export async function fetchHandebookProfile(schoolName, majorName) {
 		researchDirection = d.MajorResearchDirection || ""
 		examSubjects = parseSubjects(firstSubject)
 	}
+	const normalizedDegreeType = normalizeDegreeType(degreeType)
+	const requestedDegreeType = normalizeDegreeType(options.degreeType)
+	if (requestedDegreeType && normalizedDegreeType !== requestedDegreeType) {
+		console.log(`[Handebook] 学位类型不匹配: ${formatDegreeType(degreeType)} != ${formatDegreeType(requestedDegreeType)}`)
+		return null
+	}
+	const planNumber = Number(plannedEnrollment) || null
+	const projectLabel = [
+		major.CollegeName,
+		major.MajorName,
+		researchDirection,
+	].filter(Boolean).join(" · ")
 
 	const profile = {
 		school: major.UniversityName,
+		universityCode: major.UniversityCode,
 		major: major.MajorName,
 		majorCode: major.MajorCode,
+		degreeType: normalizedDegreeType || degreeType,
+		degreeTypeLabel: formatDegreeType(degreeType),
 		schoolLevel: inferSchoolLevel(major.UniversityPartition),
 		department: major.CollegeName,
+		learningWay: major.MajorLearningWay || "",
+		plannedEnrollment: planNumber,
+		plannedEnrollmentText: plannedEnrollment ? `${plannedEnrollment} 人` : "未公布",
+		researchDirection,
+		projectLabel,
 		examSubjects: examSubjects.length > 0 ? examSubjects : generateDefaultSubjects(major.MajorName),
-		history: [{
-			year: major.MajorEnrollmentYear || "2025",
-			applicants: 0, // 未知
-			admitted: Number(plannedEnrollment) || 0,
-			ratio: 0, // 未知
-			cutScore: 0, // 未知
-			note: `计划招生 ${plannedEnrollment} 人 | ${degreeType} | ${researchDirection}`,
-		}],
+		history: [],
 		notes: [
-			`数据来源：handebook.com（${major.UniversityName} ${major.MajorName}）`,
-			`计划招生：${plannedEnrollment} 人`,
-			`学位类型：${degreeType}`,
-			`初试科目：${firstSubject.replace(/\n/g, " | ")}`,
+			"补充来源：handebook 公开接口（仅用于考试科目、计划招生字段；录取人数、推免比例、复试线需以招生单位官网/研招网为准）",
+			`计划招生：${plannedEnrollment || "未公布"}`,
+			`学位类型：${formatDegreeType(degreeType)}`,
+			`院系/方向：${[major.CollegeName, researchDirection].filter(Boolean).join(" · ") || "未公布"}`,
+			firstSubject ? `初试科目：${firstSubject.replace(/\n/g, " | ")}` : "初试科目：未查询到",
 		],
-		source: "handebook",
+		source: "handebook_supplement",
+		sourceKind: "plan_only",
+		hasAuthoritativeAdmissionHistory: false,
 	}
 
 	return profile
+}
+
+function dedupeProfiles(profiles) {
+	const seen = new Set()
+	const result = []
+	for (const profile of profiles) {
+		const key = [
+			profile.school,
+			profile.department,
+			profile.majorCode,
+			profile.major,
+			profile.degreeType,
+			profile.learningWay,
+			profile.plannedEnrollmentText,
+			profile.researchDirection,
+		].join("::")
+		if (seen.has(key)) continue
+		seen.add(key)
+		result.push(profile)
+	}
+	return result
+}
+
+function sortProfiles(profiles) {
+	return [...profiles].sort((a, b) => {
+		const bPlan = Number(b.plannedEnrollment) || 0
+		const aPlan = Number(a.plannedEnrollment) || 0
+		if (bPlan !== aPlan) return bPlan - aPlan
+		return String(a.department || "").localeCompare(String(b.department || ""), "zh-Hans-CN")
+	})
+}
+
+function toProgramOption(profile, index) {
+	return {
+		index,
+		school: profile.school,
+		universityCode: profile.universityCode,
+		department: profile.department,
+		major: profile.major,
+		majorCode: profile.majorCode,
+		degreeType: profile.degreeType,
+		degreeTypeLabel: profile.degreeTypeLabel,
+		learningWay: profile.learningWay,
+		plannedEnrollment: profile.plannedEnrollment,
+		plannedEnrollmentText: profile.plannedEnrollmentText,
+		researchDirection: profile.researchDirection,
+		projectLabel: profile.projectLabel,
+		examSubjects: profile.examSubjects,
+		sourceKind: profile.sourceKind,
+	}
+}
+
+/**
+ * 获取 handebook 公开数据候选（考试科目、招生计划等补充字段）
+ */
+export async function fetchHandebookProfiles(schoolName, majorName, options = {}) {
+	console.log(`[Handebook] 查询 ${schoolName} ${majorName} ...`)
+
+	const majors = await findMajors(schoolName, majorName, options)
+	if (!majors.length) return []
+
+	const profiles = []
+	for (const major of majors) {
+		console.log(`[Handebook] 候选: ${major.MajorName} (${major.MajorCode}) ${major.CollegeName} 招生:${major.MajorPlannedEnrollment}`)
+		const profile = await buildHandebookProfile(major, options)
+		if (profile) profiles.push(profile)
+		await new Promise((r) => setTimeout(r, 100))
+	}
+
+	return dedupeProfiles(profiles)
+}
+
+/**
+ * 获取 handebook 公开数据（考试科目、招生人数等）
+ */
+export async function fetchHandebookProfile(schoolName, majorName, options = {}) {
+	const profiles = await fetchHandebookProfiles(schoolName, majorName, options)
+	if (!profiles.length) return null
+	const primary = profiles[0]
+	primary.programOptions = profiles.map(toProgramOption)
+	return primary
 }
 
 /**

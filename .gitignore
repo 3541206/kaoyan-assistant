@@ -4,6 +4,7 @@ data/user_materials/
 agent_experience_*.md
 
 # 构建产物
+.venv/
 KaoyanRAG-v*.zip
 __pycache__/
 *.pyc
